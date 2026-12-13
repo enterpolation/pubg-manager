@@ -79,7 +79,7 @@ def dpapi_encrypt(data: bytes, entropy: bytes,
                   description: str = "BObfuscateBuffer",
                   flags: int = 0x10) -> bytes:
     # 0x10 = CRYPTPROTECT_AUDIT, description = "BObfuscateBuffer" - ровно так
-    # пишет ConnectCache сам Steam (проверено разбором его блобов, см. selftest).
+    # пишет ConnectCache сам Steam (проверено разбором его блобов).
     out = _Blob()
     inb, ent = _mkblob(data), _mkblob(entropy)
     descr = ctypes.c_wchar_p(description) if description else None

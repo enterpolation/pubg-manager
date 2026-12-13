@@ -115,7 +115,6 @@ python manager.py conf X [--accept-all]
 python manager.py ban X --hours 24 [--at 2026-11-15T00:54]
 python manager.py unban X
 python manager.py remove X [--keep-steam] [--dry-run]
-python selftest.py [--live]       # 26 оффлайн-тестов (+ live проверка токенов)
 ```
 
 `switch` возвращает: `0` — Steam вошёл автоматически, `2` — токен к клиенту не годится
@@ -131,7 +130,7 @@ python selftest.py [--live]       # 26 оффлайн-тестов (+ live пр�
 - `local.vdf` → `ConnectCache`: ключ `crc32(account_name.lower())` в hex + `"1"`,
   значение — DPAPI-блоб (`CryptProtectData`, entropy = логин) с refresh-токеном.
   Схема проверена обратным разбором блобов, которые пишет сам Steam
-  (`selftest.py::test_steam_written_blob_decrypts`).
+  (разбором блобов, которые записал сам Steam).
 - `loginusers.vdf`: `AccountName`, `PersonaName`, `RememberPassword=1`,
   `AutoLogin=1`, `timestamp` — ключи как в файле, который пишет Steam. Файл без корня
   `users` Steam не читает, поэтому инъекция при необходимости собирает его заново.
