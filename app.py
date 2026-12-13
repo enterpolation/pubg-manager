@@ -11,7 +11,7 @@ app.py - PUBG Manager (share edition): GUI-менеджер Steam-аккаунт
 Зависимости: requests, cryptography (tkinter входит в Python).
 Запуск: python app.py  (от того же пользователя Windows, что и Steam)
 """
-import os, json, queue, threading, contextlib, webbrowser
+import os, json, queue, threading, contextlib, webbrowser, time
 from datetime import datetime
 from types import SimpleNamespace
 import tkinter as tk
@@ -20,6 +20,7 @@ from tkinter import ttk, messagebox, filedialog, simpledialog
 import manager as core
 import steamguard as sg
 import steam_login
+import steamtokens as st
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NS = SimpleNamespace()
@@ -106,6 +107,7 @@ class App:
         self._build_ui()
         self.refresh_tree()
         self.root.after(100, self.pump)
+        self.root.after(400, self.act_sync)
         self.root.after(30_000, self._tick_ban)
         self.log("PUBG Manager готов. Двойной клик по аккаунту — свойства, ПКМ — меню.")
 
@@ -138,6 +140,11 @@ class App:
 
         sm = dark_menu(m, tearoff=0)
         sm.add_command(label="Переключить Steam на аккаунт", accelerator="Ctrl+S", command=self.act_switch)
+        sm.add_separator()
+        sm.add_command(label="Синхронизировать токены из Steam", command=self.act_sync)
+        sm.add_command(label="Проверить токены (Steam API)", command=self.act_check_tokens)
+        sm.add_command(label="Перевыпустить токен", command=self.act_refresh)
+        sm.add_command(label="Диагностика…", command=self.act_doctor)
         m.add_cascade(label="Steam", menu=sm)
 
         gm = dark_menu(m, tearoff=0)
@@ -161,13 +168,14 @@ class App:
         for text, cmd in (("＋ Добавить", self.act_add_token),
                           ("🗑 Удалить", self.act_remove),
                           ("🔄 Переключить Steam", self.act_switch),
+                          ("🔍 Токены", self.act_check_tokens),
                           ("🔑 Код Guard", self.act_code),
                           ("✅ Подтверждения", self.act_conf)):
             ttk.Button(bar, text=text, command=cmd).pack(side="left", padx=2)
 
-        cols = ("name", "steamid", "persona", "guard", "ban", "added")
-        heads = ("Имя", "SteamID", "Persona", "Guard", "Бан", "Добавлен")
-        widths = (150, 150, 180, 60, 130, 120)
+        cols = ("name", "steamid", "persona", "guard", "ban", "token", "added")
+        heads = ("Имя", "SteamID", "Persona", "Guard", "Бан", "Токен", "Добавлен")
+        widths = (140, 140, 160, 50, 120, 100, 100)
         wrap = ttk.Frame(self.root)
         wrap.pack(fill="both", expand=True, padx=6)
         self.tree = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="browse")
@@ -315,8 +323,13 @@ class App:
                 tags.append("ban_ready")
             self.tree.insert("", "end", iid=r["name"], tags=tuple(tags), values=(
                 r["name"], r.get("steamid", ""), r.get("persona", ""),
-                "✔" if r.get("mafile") else "—", bmsg, (r.get("added") or "")[:10]))
+                "✔" if r.get("mafile") else "—", bmsg, self._token_brief(r),
+                (r.get("added") or "")[:10]))
         self.status_ready()
+
+    def _token_brief(self, rec: dict) -> str:
+        """aud + сколько дней осталось: только разбор JWT, без запросов в Steam."""
+        return core._token_brief(rec)
 
     def _tick_ban(self):
         if not self.root.winfo_exists():
@@ -458,24 +471,155 @@ class App:
         if rec:
             RemoveDialog(self, rec)
 
-    def act_switch(self):
+    def act_switch(self, name: str = None, skip_confirm: bool = False, force: bool = False):
+        rec = core.find_rec(core.load_store(), name) if name else self.selected()
+        if not rec:
+            return
+        if not skip_confirm and not messagebox.askyesno(
+                "Переключение Steam",
+                f"Переключить Steam на {rec['name']}?\n\n"
+                "Steam будет закрыт и запущен заново."):
+            return
+
+        def work():
+            steam_dir, lu, lv = core.steam_paths(NS)
+            records = core.load_store()
+            r = core.find_rec(records, rec["name"])
+            # 0) забрать из local.vdf токен, который Steam мог ротировать сам
+            if core.harvest_localvdf(records, lv):
+                core.save_store(records)
+            # 1) проверить токен ДО перезапуска Steam, иначе пользователь
+            #    получит окно "пароль + Steam Guard" без объяснения причины
+            if not force:
+                res = core.check_token(r)
+                if not res["ok"]:
+                    return {"state": "dead", "reason": res.get("reason"),
+                            "hint": res.get("hint", ""), "name": r["name"]}
+            core.kill_steam(False, steam_dir)
+            r = core.find_rec(core.load_store(), rec["name"])
+            print(f"== injecting {r['name']} ({r['steamid']}) ==")
+            core.inject_loginusers(lu, r["steamid"], r["name"],
+                                   r.get("persona") or r["name"], False)
+            core.inject_accounts(core.config_vdf_path(steam_dir), r["name"], r["steamid"], False)
+            core.inject_localvdf(lv, r["name"], r["token"], False)
+            core.set_autologin(r["name"], False)
+            since = int(time.time())
+            core.launch_steam(steam_dir, False)
+            out = core.watch_steam_login(steam_dir, since, 45)
+            out["name"] = r["name"]
+            if out["state"] != "ok":
+                core.cleanup_after_failed_login(steam_dir, r["name"])
+            # клиент мог записать свой device-bound токен - сохраняем его
+            records2 = core.load_store()
+            if core.harvest_localvdf(records2, lv, quiet=True):
+                core.save_store(records2)
+                print("[+] токен, который записал Steam после входа, сохранён в store")
+            return out
+
+        def done(r):
+            state = r.get("state")
+            if state == "dead":
+                hint = r.get("hint") or "токен недействителен"
+                choice = messagebox.askyesnocancel(
+                    "Токен не подходит клиенту",
+                    f"{r['name']}: {hint}\n\n"
+                    "Да  — войти по логину и паролю (Guard-код из maFile), потом переключить\n"
+                    "Нет — переключить принудительно (Steam попросит пароль вручную)\n"
+                    "Отмена — ничего не делать")
+                if choice is True:
+                    LoginDialog(self, account=core.find_rec(core.load_store(), r["name"]),
+                                then_switch=True)
+                elif choice is False:
+                    self.log(f"[!] {r['name']}: принудительное переключение с мёртвым токеном")
+                    self.act_switch(r["name"], skip_confirm=True, force=True)
+                else:
+                    self.log(f"[!] {r['name']}: токен мёртв, переключение отменено")
+                return
+            if state == "ok":
+                self.refresh_tree()
+                self.log(f"[+] Steam вошёл в {r['name']} автоматически")
+                return
+            if state == "credentials":
+                self.log(f"[!] Steam показал окно входа: токен не принят клиентом "
+                         f"({r.get('detail','')})")
+                if messagebox.askyesno(
+                        "Steam просит пароль",
+                        "Steam открыл окно входа — ни токен, ни код Guard из maFile не подошли.\n\n"
+                        "Войти по логину и паролю через менеджер?"):
+                    LoginDialog(self, account=core.find_rec(core.load_store(), r["name"]),
+                                then_switch=True)
+                return
+            self.refresh_tree()
+            self.log(f"[!] результат логина: {state} — {r.get('detail','')}")
+
+        self.run_bg(work, done=done)
+
+    def act_sync(self):
+        def work():
+            records = core.load_store()
+            _, _, lv = core.steam_paths(NS)
+            changed = core.harvest_localvdf(records, lv)
+            if changed:
+                core.save_store(records)
+            return changed
+
+        self.run_bg(work, done=lambda ch: (
+            self.refresh_tree(),
+            self.log(f"[+] токенов обновлено из local.vdf: {len(ch)}" if ch
+                     else "[=] новых токенов в local.vdf нет")))
+
+    def act_check_tokens(self):
+        def work():
+            out = []
+            for r in core.load_store():
+                res = core.check_token(r)
+                out.append((r["name"], res["ok"], res.get("reason"), res.get("hint", "")))
+                print(f"[{'+' if res['ok'] else '!'}] {r['name']}: "
+                      + ("client-токен, можно переключаться" if res["ok"]
+                         else f"не годится ({res.get('reason')}): {res.get('hint','')}"))
+            return out
+
+        def done(out):
+            self.refresh_tree()
+            bad = [o for o in out if not o[1]]
+            if bad:
+                messagebox.showwarning(
+                    "Проверка токенов",
+                    "Не годятся для клиента (нужен вход по паролю):\n\n" +
+                    "\n".join(f"• {n}: {why}" for n, ok, why, h in bad))
+            else:
+                messagebox.showinfo("Проверка токенов",
+                                    "Все токены client-типа - переключение без пароля.")
+
+        self.run_bg(work, done=done)
+
+    def act_refresh(self):
         rec = self.selected()
         if not rec:
             return
-        if not messagebox.askyesno("Переключение Steam",
-                                   f"Переключить Steam на {rec['name']}?\n\n"
-                                   "Steam будет закрыт и запущен заново."):
-            return
+
         def work():
-            steam_dir, lu, lv = core.steam_paths(NS)
-            core.kill_steam(False)
-            core.inject_loginusers(lu, rec["steamid"], rec["name"],
-                                   rec.get("persona") or rec["name"], False)
-            core.inject_localvdf(lv, rec["name"], rec["token"], False)
-            core.set_autologin(rec["name"], False)
-            core.launch_steam(steam_dir, False)
-            return rec["name"]
-        self.run_bg(work, done=lambda n: self.log(f"[+] Steam переключён на {n}"))
+            records = core.load_store()
+            r = core.find_rec(records, rec["name"])
+            res = st.check(r["token"], r["steamid"])
+            if res["ok"]:
+                r["token"] = res["refresh_token"] or r["token"]
+                r["token_source"] = "rotated"
+                core.save_store(records)
+            return res
+
+        def done(res):
+            self.refresh_tree()
+            if res["ok"]:
+                cur = core.find_rec(core.load_store(), rec["name"])
+                self.log(f"[+] токен {rec['name']} перевыпущен: {st.describe(cur['token'])}")
+            else:
+                self.log(f"[!] {rec['name']}: {st.eresult(res['eresult'])} — нужен вход по паролю")
+
+        self.run_bg(work, done=done)
+
+    def act_doctor(self):
+        self.run_bg(lambda: core.cmd_doctor(SimpleNamespace(offline=False)))
 
     def act_code(self):
         rec = self.selected()
@@ -568,6 +712,7 @@ class App:
                             "PUBG Manager (share edition)\n\n"
                             "Менеджер Steam-аккаунтов:\n"
                             "инъекция refresh-токена (DPAPI / local.vdf / loginusers.vdf),\n"
+                            "проверка токена в Steam API и контроль автологина,\n"
                             "вход по логину/паролю, SDA maFile (Guard-коды, подтверждения).\n\n"
                             "Запускать от пользователя Windows, под которым работает Steam.")
 
@@ -619,11 +764,19 @@ class AddTokenDialog(tk.Toplevel):
 
 
 class LoginDialog(tk.Toplevel):
-    def __init__(self, app: App):
+    """
+    Вход по логину/паролю -> свежий refresh-токен с IP этого ПК.
+
+    maFile подставляется автоматически (привязанный к аккаунту или найденный
+    по логину в mafiles//Downloads), поэтому Guard-код вводится сам.
+    """
+    def __init__(self, app: App, account: dict = None, then_switch: bool = False):
         super().__init__(app.root)
         self.app = app
+        self.account = account
+        self.then_switch = then_switch
         self.title("Вход по логину/паролю")
-        self.geometry("560x300")
+        self.geometry("600x330")
         self.resizable(False, False)
         self.configure(bg=DARK["bg"])
         self.transient(app.root)
@@ -636,22 +789,49 @@ class LoginDialog(tk.Toplevel):
         ttk.Label(f, text="Пароль:").grid(row=2, column=0, sticky="w")
         self.pwd = ttk.Entry(f, width=40, show="*")
         self.pwd.grid(row=3, column=0, columnspan=2, sticky="we", pady=(0, 6))
-        ttk.Label(f, text="maFile (необязательно — Guard-код введётся автоматически):").grid(
+        ttk.Label(f, text="maFile (Guard-код вводится автоматически):").grid(
             row=4, column=0, columnspan=2, sticky="w")
         mf = ttk.Frame(f)
         mf.grid(row=5, column=0, columnspan=2, sticky="we", pady=(0, 6))
         self.mafile = ttk.Entry(mf)
         self.mafile.pack(side="left", fill="x", expand=True)
         ttk.Button(mf, text="Обзор…", command=self.browse).pack(side="left", padx=(6, 0))
-        ttk.Label(f, text="Без maFile код запросят вручную (письмо/аутентификатор).\n"
-                          "Существующий аккаунт: токен будет обновлён на свежий.",
-                  style="Dim.TLabel").grid(row=6, column=0, columnspan=2, sticky="w")
+        ttk.Button(mf, text="Найти", command=self.autofind).pack(side="left", padx=(4, 0))
+        self.hint = tk.StringVar(value="")
+        ttk.Label(f, textvariable=self.hint, style="Dim.TLabel").grid(
+            row=6, column=0, columnspan=2, sticky="w")
+        ttk.Label(f, text="Пароль нужен один раз: Steam выдаст токен с IP этого ПК,\n"
+                          "дальше переключение идёт без пароля (пока токен жив).",
+                  style="Dim.TLabel").grid(row=7, column=0, columnspan=2, sticky="w")
         bf = ttk.Frame(f)
-        bf.grid(row=7, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        bf.grid(row=8, column=0, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Button(bf, text="Отмена", command=self.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(bf, text="Войти", command=self.ok).pack(side="right")
         f.columnconfigure(0, weight=1)
-        self.name.focus_set()
+
+        if account:
+            self.name.insert(0, account["name"])
+            p = core.resolve_mafile(account["name"], account)
+            if p:
+                self.mafile.insert(0, p)
+                self.hint.set(f"Guard-код: {os.path.basename(p)}")
+            self.pwd.focus_set()
+        else:
+            self.name.focus_set()
+        self.name.bind("<FocusOut>", lambda e: self.autofind())
+        self.name.bind("<Return>", lambda e: self.pwd.focus_set())
+
+    def autofind(self):
+        """Подставляет maFile по логину, если поле пустое."""
+        if self.mafile.get().strip():
+            return
+        name = self.name.get().strip().lower()
+        p = core.resolve_mafile(name) if name else None
+        if p:
+            self.mafile.insert(0, p)
+            self.hint.set(f"Guard-код: {os.path.basename(p)}")
+        elif name:
+            self.hint.set("maFile не найден — код Guard придётся ввести вручную")
 
     def browse(self):
         p = filedialog.askopenfilename(title="SDA maFile", parent=self,
@@ -659,9 +839,10 @@ class LoginDialog(tk.Toplevel):
         if p:
             self.mafile.delete(0, "end")
             self.mafile.insert(0, p)
+            self.hint.set(f"Guard-код: {os.path.basename(p)}")
 
     def ok(self):
-        name, pwd = self.name.get().strip(), self.pwd.get()
+        name, pwd = self.name.get().strip().lower(), self.pwd.get()
         mpath = self.mafile.get().strip()
         if not name or not pwd:
             messagebox.showwarning("PUBG Manager", "Заполните логин и пароль.", parent=self)
@@ -670,33 +851,19 @@ class LoginDialog(tk.Toplevel):
             messagebox.showwarning("PUBG Manager", "maFile не найден.", parent=self)
             return
         self.destroy()
+
         def work():
-            ma = sg.load_mafile(mpath) if mpath else None
-            if ma is None:
-                existing = next((r for r in core.load_store() if r["name"] == name.lower()), None)
-                cand = os.path.join(HERE, existing["mafile"]) if existing and existing.get("mafile") \
-                    else os.path.join(HERE, "mafiles", name.lower() + ".maFile")
-                if os.path.exists(cand):
-                    ma = sg.load_mafile(cand)
-            res = steam_login.login_with_password(name, pwd, ma,
-                                                  ask_code=lambda p: self.app.ask_code_sync(p, ma))
-            recs = core.load_store()
-            rec = next((r for r in recs if r["name"] == res["name"]), None)
-            existed = rec is not None
-            if rec:
-                rec["token"], rec["steamid"] = res["token"], res["steamid"]
-            else:
-                rec = core._new_record(res["name"], res["token"], None, res["steamid"])
-                recs.append(rec)
-            if mpath:
-                core._bind_mafile(rec, mpath)
-            core.save_store(recs)
-            return rec["name"], existed
+            return core._login_and_store(name, pwd, mpath or None,
+                                         ask_code=self.app.ask_code_sync, log=print)
+
         def done(r):
-            n, existed = r
+            rec, existed = r
             self.app.refresh_tree()
-            self.app.log(f"[+] {'перелогин' if existed else 'добавлен'} {n}: "
-                         f"свежий токен с IP этого ПК")
+            self.app.log(f"[+] {'токен обновлён' if existed else 'добавлен'} {rec['name']}: "
+                         f"свежий токен с IP этого ПК ({st.describe(rec['token'])})")
+            if self.then_switch:
+                self.app.act_switch(rec["name"], skip_confirm=True, force=True)
+
         self.app.run_bg(work, done=done)
 
 
@@ -730,8 +897,9 @@ class RemoveDialog(tk.Toplevel):
         self.destroy()
         def work():
             if also_steam:
-                _, lu, lv = core.steam_paths(NS)
+                sd, lu, lv = core.steam_paths(NS)
                 core.remove_loginusers(lu, rec["steamid"], False)
+                core.remove_accounts(core.config_vdf_path(sd), rec["name"], False)
                 core.remove_localvdf(lv, rec["name"], False)
                 core.clear_autologin_if(rec["name"], False)
             if rec.get("mafile"):
@@ -805,8 +973,11 @@ class ConfDialog(tk.Toplevel):
         self.reload()
 
     def reload(self):
-        self.app.run_bg(lambda: sg.list_confirmations(self.ma, self.rec["token"]),
-                        done=self.fill, quiet=True)
+        self.app.run_bg(
+            lambda: sg.list_confirmations(
+                self.ma, self.rec["token"],
+                on_new_token=lambda t: core._save_rotated(self.rec, t)),
+            done=self.fill, quiet=True)
 
     def fill(self, confs):
         if not self.winfo_exists():
@@ -830,7 +1001,9 @@ class ConfDialog(tk.Toplevel):
             ok = 0
             for cid in ids:
                 c = self.confs[cid]
-                if sg.respond_confirmation(self.ma, cid, c["nonce"], accept, self.rec["token"]):
+                if sg.respond_confirmation(self.ma, cid, c["nonce"], accept,
+                                           self.rec["token"],
+                                           on_new_token=lambda t: core._save_rotated(self.rec, t)):
                     ok += 1
                     print(f"[{'+' if accept else '-'}] {cid}")
             return ok
@@ -849,11 +1022,20 @@ class PropsDialog(tk.Toplevel):
         self.transient(app.root)
         f = ttk.Frame(self, padding=12)
         f.pack(fill="both", expand=True)
+        try:
+            tok_info = st.describe(rec["token"])
+        except Exception:
+            tok_info = "битый токен"
+        mp = rec.get("mafile") or core.resolve_mafile(rec["name"], rec)
+        _, bmsg = core.ban_status(rec)
         rows = [
             ("Логин", rec["name"]),
             ("SteamID64", rec.get("steamid", "")),
             ("Persona", rec.get("persona", "")),
-            ("maFile", rec.get("mafile") or "не привязан"),
+            ("maFile", mp or "не найден"),
+            ("Токен", tok_info),
+            ("Источник токена", rec.get("token_source", "-")),
+            ("Бан", bmsg),
             ("Добавлен", rec.get("added", "")),
         ]
         info = ttk.Frame(f)
@@ -862,9 +1044,13 @@ class PropsDialog(tk.Toplevel):
             ttk.Label(info, text=k + ":", style="Dim.TLabel").grid(row=i, column=0, sticky="w")
             ttk.Label(info, text=str(v)).grid(row=i, column=1, sticky="w", padx=(8, 0))
 
+        self.check_var = tk.StringVar(value="")
+        ttk.Label(f, textvariable=self.check_var, style="Dim.TLabel").pack(anchor="w", pady=(6, 0))
+
         bf = ttk.Frame(f)
         bf.pack(fill="x", pady=8)
         ttk.Button(bf, text="Открыть профиль", command=self.open_profile).pack(side="left")
+        ttk.Button(bf, text="Проверить токен", command=self.check_token).pack(side="left", padx=6)
         ttk.Button(bf, text="Копировать токен", command=self.copy_token).pack(side="left", padx=6)
         self.show_tok = tk.BooleanVar(value=False)
         ttk.Checkbutton(bf, text="Показать токен", variable=self.show_tok,
@@ -887,6 +1073,22 @@ class PropsDialog(tk.Toplevel):
         self.clipboard_clear()
         self.clipboard_append(self.rec["token"])
         self.app.log(f"[+] токен {self.rec['name']} скопирован в буфер")
+
+    def check_token(self):
+        self.check_var.set("проверяем токен в Steam…")
+        rec = core.find_rec(core.load_store(), self.rec["name"])
+
+        def work():
+            return core.check_token(rec)
+
+        def done(res):
+            self.app.refresh_tree()
+            if res["ok"]:
+                self.check_var.set(f"✔ client-токен ({st.describe(rec['token'])})")
+            else:
+                self.check_var.set(f"✖ {res.get('hint','')}")
+
+        self.app.run_bg(work, done=done, quiet=True)
 
     def open_profile(self):
         webbrowser.open(f"https://steamcommunity.com/profiles/{self.rec['steamid']}")
